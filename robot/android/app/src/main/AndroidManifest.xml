@@ -47,6 +47,7 @@
         android:usesCleartextTraffic="true">
         <activity android:name=".main.MainActivity"
             android:launchMode="singleInstance"
+            android:screenOrientation="landscape"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -96,6 +97,16 @@
             android:launchMode="singleTask" />
 
         <service android:name="net.majorkernelpanic.streaming.rtsp.RtspServer" />
+
+        <!-- Local offline build: disable Firebase auto-initialization because the
+             repository ships a dummy google-services.json placeholder. Firebase auth
+             and Playground features remain unavailable until a real config is added. -->
+        <provider
+            android:name="com.google.firebase.provider.FirebaseInitProvider"
+            android:authorities="${applicationId}.firebaseinitprovider"
+            android:enabled="false"
+            android:exported="false"
+            tools:node="merge" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

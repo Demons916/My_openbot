@@ -171,6 +171,7 @@ public class UsbConnection {
   private void onSerialDataReceived(String data) {
     // Add whatever you want here
     LOGGER.i("Serial data received from USB: " + data);
+    Timber.i("Serial data received from USB: %s", data);
     localBroadcastManager.sendBroadcast(
         new Intent(Constants.DEVICE_ACTION_DATA_RECEIVED)
             .putExtra("from", "usb")

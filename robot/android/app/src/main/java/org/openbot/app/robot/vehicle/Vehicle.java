@@ -17,11 +17,13 @@ import org.openbot.app.robot.utils.Enums;
 
 public class Vehicle {
 
+  private static final int LEFT_MOTOR_TRIM_PERCENT = 87;
+
   private final Noise noise = new Noise(1000, 2000, 5000);
   private boolean noiseEnabled = false;
 
   private int indicator = 0;
-  private int speedMultiplier = 192; // 128,192,255
+  private int speedMultiplier = 128; // 128,192,255
   private Control control = new Control(0, 0);
 
   private final SensorReading batteryVoltage = new SensorReading();
@@ -431,6 +433,7 @@ public class Vehicle {
 
   protected void sendHeartbeat(int timeout_ms) {
     sendStringToDevice(String.format(Locale.getDefault(), "h%d\n", timeout_ms));
+    sendStringToDevice(String.format(Locale.US, "k%d\n", LEFT_MOTOR_TRIM_PERCENT));
   }
 
   protected void setSonarFrequency(int interval_ms) {

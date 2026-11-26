@@ -228,10 +228,7 @@ public class ImageUtils {
   }
 
   public static int getScreenOrientation(Activity activity) {
-    int rotation =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-            ? activity.getDisplay().getRotation()
-            : activity.getWindowManager().getDefaultDisplay().getRotation();
+    int rotation = getDisplayRotation(activity);
     switch (rotation) {
       case Surface.ROTATION_270:
         return 270;
@@ -243,5 +240,11 @@ public class ImageUtils {
       default:
         return 0;
     }
+  }
+
+  public static int getDisplayRotation(Activity activity) {
+    return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        ? activity.getDisplay().getRotation()
+        : activity.getWindowManager().getDefaultDisplay().getRotation();
   }
 }

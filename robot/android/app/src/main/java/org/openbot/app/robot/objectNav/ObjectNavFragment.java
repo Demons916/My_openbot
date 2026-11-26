@@ -1,5 +1,6 @@
 package org.openbot.app.robot.objectNav;
 
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -7,9 +8,14 @@ import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.LayoutInflater;
@@ -28,6 +34,8 @@ import java.io.IOException;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jetbrains.annotations.NotNull;
 import org.openbot.app.robot.R;
 import org.openbot.app.robot.common.CameraFragment;
@@ -49,18 +57,149 @@ import org.openbot.app.robot.vehicle.Control;
 import timber.log.Timber;
 
 public class ObjectNavFragment extends CameraFragment {
+  private enum VisualDriveMode {
+    STOP,
+    STRAIGHT,
+    TURN,
+    GOAL
+  }
+
+  private enum GyroTurnFinishReason {
+    TARGET_REACHED,
+    COAST_STOP,
+    OVERSHOOT,
+    WRONG_DIRECTION,
+    TIMEOUT,
+    MODE_CHANGED,
+    VISUAL_STOP
+  }
+
   private FragmentObjectNavBinding binding;
   private Handler handler;
   private HandlerThread handlerThread;
 
-  private boolean computingNetwork = false;
+  private static final long MIN_CONTROL_TIMEOUT_MS = 350;
+  private static final long HEADING_CONTROL_INTERVAL_MS = 20;
+  private static final long CONTROL_INFO_UPDATE_INTERVAL_MS = 100;
+  private static final float GYRO_HEADING_DEADBAND_DEG = 0.7f;
+  private static final float GYRO_HEADING_KP = 0.023f;
+  private static final float GYRO_HEADING_KD = 0.0013f;
+  private static final float GYRO_HEADING_KI = 0.005f;
+  private static final float GYRO_HEADING_DERIVATIVE_FILTER = 0.25f;
+  private static final float GYRO_HEADING_INTEGRAL_LIMIT = 10.0f;
+  private static final float GYRO_HEADING_MAX_DIFF = 0.55f;
+  private static final float GYRO_HEADING_STARTUP_MAX_DIFF = 0.22f;
+  private static final long GYRO_HEADING_STARTUP_MS = 250;
+  private static final float STRAIGHT_STOP_HOLD_DEADBAND_DEG = 1.5f;
+  private static final long STRAIGHT_STOP_HOLD_SETTLE_MS = 250;
+  private static final long STRAIGHT_STOP_HOLD_TIMEOUT_MS = 1200;
+  private static final float STRAIGHT_STOP_HOLD_CONTROL = 0.55f;
+  private static final long STRAIGHT_HEADING_INTERRUPT_GRACE_MS = 700;
+  private static final float GYRO_TURN_MAX_BEARING_DEG = 15.0f;
+  private static final float GYRO_TURN_MIN_BEARING_DEG = 2.0f;
+  private static final float GYRO_TURN_DEADBAND_DEG = 1.2f;
+  private static final float GYRO_TURN_WRONG_DIRECTION_MIN_DEG = 3.0f;
+  private static final long GYRO_TURN_WRONG_DIRECTION_MIN_MS = 300;
+  private static final float GYRO_TURN_CONTROL_SMOOTHING = 0.35f;
+  private static final float GYRO_TURN_COAST_STOP_ZONE_DEG = 15.0f;
+  private static final float GYRO_TURN_COAST_STOP_MIN_RATE_DPS = 5.0f;
+  private static final float GYRO_TURN_MAX_OVERSHOOT_DEG = 5.0f;
+  private static final long GYRO_TURN_BRAKE_LEAD_MS = 180;
+  private static final float GYRO_TURN_MAX_BRAKE_LEAD_DEG = 6.0f;
+  private static final float GYRO_TURN_YAW_RATE_FILTER = 0.25f;
+  private static final float GYRO_STRAIGHT_YAW_SIGN = -1.0f;
+  private static final float GYRO_TURN_TARGET_YAW_SIGN = 1.0f;
+  private static final float GYRO_TURN_CENTER_SETTLED_ERROR = 0.10f;
+  private static final float GYRO_TURN_RESTART_ERROR = 0.20f;
+  private static final long GYRO_TURN_TIMEOUT_MS = 3000;
+  private static final long GYRO_TURN_COOLDOWN_MS = 250;
+  private static final long TARGET_VISIBILITY_GRACE_MS = 500;
+  private final FinalHeadingController finalHeadingController =
+      new FinalHeadingController(GYRO_TURN_TARGET_YAW_SIGN, GYRO_TURN_MAX_BEARING_DEG);
+
+  private final AtomicBoolean computingNetwork = new AtomicBoolean(false);
+  private final AtomicInteger inferenceGeneration = new AtomicInteger(0);
+  private final Handler controlTimeoutHandler = new Handler(Looper.getMainLooper());
+  private volatile boolean networkModeEnabled = false;
+  private Runnable controlTimeoutRunnable;
+  private volatile Handler headingControlHandler;
+  private HandlerThread headingControlThread;
+  private final Runnable headingControlRunnable =
+      new Runnable() {
+        @Override
+        public void run() {
+          Handler handler = headingControlHandler;
+          if (handler == null) {
+            return;
+          }
+          runHeadingControlTick();
+          if (headingControlHandler == handler) {
+            handler.postDelayed(this, HEADING_CONTROL_INTERVAL_MS);
+          }
+        }
+      };
   public static float MINIMUM_CONFIDENCE_TF_OD_API = 0.5f;
+
+  private SensorManager sensorManager;
+  private Sensor headingSensor;
+  private volatile boolean gyroHeadingValid;
+  private volatile float currentYawDeg;
+  private boolean straightHeadingActive;
+  private float straightReferenceYawDeg;
+  private float straightHeadingIntegral;
+  private float lastStraightHeadingError;
+  private float filteredStraightHeadingErrorRate;
+  private long straightHeadingStartedAt;
+  private long straightStopDetectedAt;
+  private boolean straightStopHoldStarted;
+  private long lastStraightCorrectionAt;
+  private long lastStraightHeadingLogAt;
+  private long lastStraightHeadingActiveAt;
+  private volatile boolean gyroTurnActive;
+  private float gyroTurnStartYawDeg;
+  private float gyroTurnTargetDeltaDeg;
+  private float smoothedGyroTurnControl;
+  private float lastGyroTurnYawDeg;
+  private long lastGyroTurnYawAt;
+  private float filteredGyroTurnYawRateDps;
+  private long gyroTurnStartedAt;
+  private long gyroTurnCooldownUntil;
+  private boolean gyroTurnRestartBlocked;
+  private long gyroTurnCompletionVisionTimestamp;
+  private volatile long lastTargetVisibleAt;
+  private volatile long lastVisualUpdateAt;
+  private volatile float visualCenterError;
+  private volatile boolean visualGoalReached;
+  private volatile VisualDriveMode visualDriveMode = VisualDriveMode.STOP;
+  private volatile Control visualControl = new Control(0.0f, 0.0f);
+  private Control lastAppliedControl;
+  private long lastControlSentAt;
+  private long lastControlInfoUpdateAt;
+  private final float[] rotationMatrix = new float[9];
+
+  private final SensorEventListener headingListener =
+      new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+          SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values);
+          float cameraHeadingDeg =
+              HeadingMath.cameraHeadingDeg(
+                  rotationMatrix, lensFacing == CameraSelector.LENS_FACING_FRONT);
+          if (Float.isFinite(cameraHeadingDeg)) {
+            currentYawDeg = cameraHeadingDeg;
+            gyroHeadingValid = true;
+          }
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+      };
 
   private static final float TEXT_SIZE_DIP = 10;
 
   private Detector detector;
 
-  private boolean mirrorControl;
+  private volatile boolean mirrorControl;
   private Matrix frameToCropTransform;
   private Bitmap croppedBitmap;
   private int sensorOrientation;
@@ -74,7 +213,7 @@ public class ObjectNavFragment extends CameraFragment {
   private int numThreads = -1;
   private String classType = "person";
 
-  private long lastProcessingTimeMs = -1;
+  private volatile long lastProcessingTimeMs = -1;
   private long frameNum = 0;
 
   private final boolean isBenchmarkMode = false;
@@ -98,6 +237,8 @@ public class ObjectNavFragment extends CameraFragment {
 
   @Override
   public void onDestroyView() {
+    stopHeadingControlLoop();
+    cancelControlTimeout();
     super.onDestroyView();
     BotToControllerEventBus.emitEvent(ConnectionUtils.createStatus("FRAGMENT_TYPE", "CLOSE"));
   }
@@ -241,7 +382,9 @@ public class ObjectNavFragment extends CameraFragment {
     binding.dynamicSpeed.setOnClickListener(
         v -> {
           preferencesManager.setDynamicSpeed(binding.dynamicSpeed.isChecked());
-          tracker.setDynamicSpeed(preferencesManager.getDynamicSpeed());
+          if (tracker != null) {
+            tracker.setDynamicSpeed(preferencesManager.getDynamicSpeed());
+          }
         });
   }
 
@@ -255,7 +398,7 @@ public class ObjectNavFragment extends CameraFragment {
     //     getMaxAnalyseImageSize().getHeight());
     frameToCropTransform = null;
 
-    sensorOrientation = 90 - ImageUtils.getScreenOrientation(requireActivity());
+    sensorOrientation = getRotationDegrees();
 
     final float textSizePx =
         TypedValue.applyDimension(
@@ -288,7 +431,8 @@ public class ObjectNavFragment extends CameraFragment {
   }
 
   protected void onInferenceConfigurationChanged() {
-    computingNetwork = false;
+    inferenceGeneration.incrementAndGet();
+    computingNetwork.set(false);
     if (croppedBitmap == null) {
       // Defer creation until we're getting camera frames.
       return;
@@ -365,6 +509,18 @@ public class ObjectNavFragment extends CameraFragment {
   public synchronized void onResume() {
     croppedBitmap = null;
     tracker = null;
+    setNetworkEnabled(false);
+    sensorManager = (SensorManager) requireContext().getSystemService(Context.SENSOR_SERVICE);
+    if (sensorManager != null) {
+      headingSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
+      if (headingSensor == null) {
+        headingSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
+      }
+      if (headingSensor != null) {
+        sensorManager.registerListener(
+            headingListener, headingSensor, SensorManager.SENSOR_DELAY_GAME);
+      }
+    }
     handlerThread = new HandlerThread("inference");
     handlerThread.start();
     handler = new Handler(handlerThread.getLooper());
@@ -374,6 +530,13 @@ public class ObjectNavFragment extends CameraFragment {
 
   @Override
   public synchronized void onPause() {
+    if (sensorManager != null) {
+      sensorManager.unregisterListener(headingListener);
+      sensorManager = null;
+      headingSensor = null;
+    }
+    gyroHeadingValid = false;
+    setNetworkEnabled(false);
     handlerThread.quitSafely();
     try {
       handlerThread.join();
@@ -429,6 +592,13 @@ public class ObjectNavFragment extends CameraFragment {
 
   private void setNetworkEnabled(boolean b) {
     binding.autoSwitch.setChecked(b);
+    networkModeEnabled = b;
+    inferenceGeneration.incrementAndGet();
+    computingNetwork.set(false);
+    resetGyroTurnState();
+    resetStraightHeading();
+    finalHeadingController.reset();
+    resetVisualDriveState();
     emitNetworkStatus(b);
 
     binding.controllerContainer.controlMode.setEnabled(!b);
@@ -440,7 +610,17 @@ public class ObjectNavFragment extends CameraFragment {
     binding.controllerContainer.speedMode.setAlpha(b ? 0.5f : 1f);
 
     resetFpsUi();
-    if (!b) handler.postDelayed(() -> vehicle.setControl(0, 0), Math.max(lastProcessingTimeMs, 50));
+    if (b) {
+      startHeadingControlLoop();
+    } else {
+      stopHeadingControlLoop();
+      cancelControlTimeout();
+      if (tracker != null) {
+        tracker.clearTrackedObjects();
+      }
+      vehicle.stopBot();
+      binding.trackingOverlay.postInvalidate();
+    }
   }
 
   @Override
@@ -448,73 +628,94 @@ public class ObjectNavFragment extends CameraFragment {
     if (tracker == null) updateCropImageInfo();
 
     ++frameNum;
-    if (binding != null && binding.autoSwitch.isChecked()) {
-      // If network is busy, return.
-      if (computingNetwork) {
+    if (binding != null && networkModeEnabled) {
+      // Only one inference may be active, and its result must belong to this generation.
+      if (!computingNetwork.compareAndSet(false, true)) {
         return;
       }
-
-      computingNetwork = true;
+      final int generation = inferenceGeneration.get();
       Timber.i("Putting image " + frameNum + " for detection in bg thread.");
 
       runInBackground(
           () -> {
-            final Canvas canvas = new Canvas(croppedBitmap);
-            if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
-              canvas.drawBitmap(
-                  CameraUtils.flipBitmapHorizontal(bitmap), frameToCropTransform, null);
-            } else {
-              canvas.drawBitmap(bitmap, frameToCropTransform, null);
-            }
-
-            if (detector != null) {
-              Timber.i("Running detection on image %s", frameNum);
-              final long startTime = SystemClock.elapsedRealtime();
-              final List<Detector.Recognition> results =
-                  detector.recognizeImage(croppedBitmap, classType);
-              lastProcessingTimeMs = SystemClock.elapsedRealtime() - startTime;
-
-              if (!results.isEmpty())
-                Timber.i(
-                    "Object: "
-                        + results.get(0).getLocation().centerX()
-                        + ", "
-                        + results.get(0).getLocation().centerY()
-                        + ", "
-                        + results.get(0).getLocation().height()
-                        + ", "
-                        + results.get(0).getLocation().width());
-
-              cropCopyBitmap = Bitmap.createBitmap(croppedBitmap);
-              final Canvas canvas1 = new Canvas(cropCopyBitmap);
-              final Paint paint = new Paint();
-              paint.setColor(Color.RED);
-              paint.setStyle(Paint.Style.STROKE);
-              paint.setStrokeWidth(2.0f);
-
-              final List<Detector.Recognition> mappedRecognitions = new LinkedList<>();
-
-              for (final Detector.Recognition result : results) {
-                final RectF location = result.getLocation();
-                if (location != null && result.getConfidence() >= MINIMUM_CONFIDENCE_TF_OD_API) {
-                  canvas1.drawRect(location, paint);
-                  cropToFrameTransform.mapRect(location);
-                  result.setLocation(location);
-                  mappedRecognitions.add(result);
-                }
+            try {
+              if (!networkModeEnabled || generation != inferenceGeneration.get()) {
+                return;
               }
 
-              tracker.trackResults(mappedRecognitions, frameNum);
-              Control target = tracker.updateTarget();
-              if (mirrorControl) {
-                handleDriveCommand(target.mirror());
+              final Canvas canvas = new Canvas(croppedBitmap);
+              if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                canvas.drawBitmap(
+                    CameraUtils.flipBitmapHorizontal(bitmap), frameToCropTransform, null);
               } else {
-                handleDriveCommand(target);
+                canvas.drawBitmap(bitmap, frameToCropTransform, null);
               }
-              binding.trackingOverlay.postInvalidate();
-            }
 
-            computingNetwork = false;
+              if (detector != null) {
+                Timber.i("Running detection on image %s", frameNum);
+                final long startTime = SystemClock.elapsedRealtime();
+                final List<Detector.Recognition> results =
+                    detector.recognizeImage(croppedBitmap, classType);
+                lastProcessingTimeMs = SystemClock.elapsedRealtime() - startTime;
+
+                if (!results.isEmpty())
+                  Timber.i(
+                      "Object: "
+                          + results.get(0).getLocation().centerX()
+                          + ", "
+                          + results.get(0).getLocation().centerY()
+                          + ", "
+                          + results.get(0).getLocation().height()
+                          + ", "
+                          + results.get(0).getLocation().width());
+
+                cropCopyBitmap = Bitmap.createBitmap(croppedBitmap);
+                final Canvas canvas1 = new Canvas(cropCopyBitmap);
+                final Paint paint = new Paint();
+                paint.setColor(Color.RED);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(2.0f);
+
+                final List<Detector.Recognition> mappedRecognitions = new LinkedList<>();
+
+                for (final Detector.Recognition result : results) {
+                  final RectF location = result.getLocation();
+                  if (location != null && result.getConfidence() >= MINIMUM_CONFIDENCE_TF_OD_API) {
+                    canvas1.drawRect(location, paint);
+                    cropToFrameTransform.mapRect(location);
+                    result.setLocation(location);
+                    mappedRecognitions.add(result);
+                  }
+                }
+
+                if (!networkModeEnabled || generation != inferenceGeneration.get()) {
+                  return;
+                }
+
+                tracker.trackResults(mappedRecognitions, frameNum);
+                Control target = tracker.updateTarget();
+                Timber.i(
+                    "Tracking target: center=%.3f area=%.3f left=%.2f right=%.2f goalStop=%s goalReached=%s",
+                    tracker.getLastCenterErrorNormalized(),
+                    tracker.getLastBoxAreaRatio(),
+                    target.getLeft(),
+                    target.getRight(),
+                    tracker.isGoalStop(),
+                    tracker.isGoalReached());
+                if (mirrorControl) {
+                  handleDriveCommand(target.mirror());
+                } else {
+                  handleDriveCommand(target);
+                }
+                armControlTimeout();
+                binding.trackingOverlay.postInvalidate();
+              }
+            } catch (RuntimeException e) {
+              Timber.e(e, "Inference failed");
+              vehicle.stopBot();
+            } finally {
+              computingNetwork.set(false);
+            }
           });
       if (lastProcessingTimeMs > 0) {
         if (isBenchmarkMode) {
@@ -523,6 +724,32 @@ public class ObjectNavFragment extends CameraFragment {
           if (processedFrames >= movingAvgSize) updateFpsUi(avgProcessingTimeMs);
         } else updateFpsUi(lastProcessingTimeMs);
       }
+    }
+  }
+
+  private void armControlTimeout() {
+    controlTimeoutHandler.post(
+        () -> {
+          cancelControlTimeout();
+          long timeoutMs = Math.max(MIN_CONTROL_TIMEOUT_MS, (long) (lastProcessingTimeMs * 2.0f));
+          controlTimeoutRunnable =
+              () -> {
+                if (networkModeEnabled) {
+                  vehicle.stopBot();
+                  if (tracker != null) {
+                    tracker.clearTrackedObjects();
+                  }
+                  binding.trackingOverlay.postInvalidate();
+                }
+              };
+          controlTimeoutHandler.postDelayed(controlTimeoutRunnable, timeoutMs);
+        });
+  }
+
+  private void cancelControlTimeout() {
+    if (controlTimeoutRunnable != null) {
+      controlTimeoutHandler.removeCallbacks(controlTimeoutRunnable);
+      controlTimeoutRunnable = null;
     }
   }
 
@@ -541,7 +768,411 @@ public class ObjectNavFragment extends CameraFragment {
   }
 
   protected void handleDriveCommand(Control control) {
-    vehicle.setControl(control);
+    long now = SystemClock.elapsedRealtime();
+    boolean targetVisible = tracker != null && tracker.isTargetVisible();
+    if (!targetVisible) {
+      visualDriveMode = VisualDriveMode.STOP;
+      visualControl = new Control(0.0f, 0.0f);
+      visualGoalReached = false;
+      visualCenterError = 0.0f;
+      return;
+    }
+
+    visualControl = control;
+    visualCenterError = tracker == null ? 0.0f : tracker.getLastCenterErrorNormalized();
+    visualGoalReached = tracker != null && tracker.isGoalReached();
+    lastTargetVisibleAt = now;
+    lastVisualUpdateAt = now;
+
+    boolean pivot =
+        (control.getLeft() > 0.0f && control.getRight() == 0.0f)
+            || (control.getLeft() == 0.0f && control.getRight() > 0.0f);
+    if (visualGoalReached) {
+      visualDriveMode = VisualDriveMode.GOAL;
+    } else if (pivot) {
+      visualDriveMode = VisualDriveMode.TURN;
+    } else if (control.getLeft() > 0.0f && control.getRight() > 0.0f) {
+      visualDriveMode = VisualDriveMode.STRAIGHT;
+    } else {
+      visualDriveMode = VisualDriveMode.STOP;
+    }
+  }
+
+  private void startHeadingControlLoop() {
+    if (headingControlThread != null) {
+      Handler handler = headingControlHandler;
+      if (handler != null) {
+        handler.removeCallbacks(headingControlRunnable);
+        handler.post(headingControlRunnable);
+      }
+      return;
+    }
+
+    headingControlThread = new HandlerThread("heading-control");
+    headingControlThread.start();
+    headingControlHandler = new Handler(headingControlThread.getLooper());
+    lastAppliedControl = null;
+    lastControlSentAt = 0;
+    lastControlInfoUpdateAt = 0;
+    headingControlHandler.post(headingControlRunnable);
+  }
+
+  private void stopHeadingControlLoop() {
+    Handler handler = headingControlHandler;
+    headingControlHandler = null;
+    if (handler != null) {
+      handler.removeCallbacks(headingControlRunnable);
+    }
+
+    HandlerThread thread = headingControlThread;
+    headingControlThread = null;
+    if (thread != null) {
+      thread.quitSafely();
+      try {
+        thread.join(500);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
+    lastAppliedControl = null;
+    lastControlSentAt = 0;
+  }
+
+  private void resetVisualDriveState() {
+    visualDriveMode = VisualDriveMode.STOP;
+    visualControl = new Control(0.0f, 0.0f);
+    visualCenterError = 0.0f;
+    visualGoalReached = false;
+    lastVisualUpdateAt = 0;
+  }
+
+  private synchronized void runHeadingControlTick() {
+    long now = SystemClock.elapsedRealtime();
+    if (!networkModeEnabled) {
+      applyHeadingControl(new Control(0.0f, 0.0f), now);
+      return;
+    }
+
+    long staleTimeoutMs = Math.max(MIN_CONTROL_TIMEOUT_MS, (long) (lastProcessingTimeMs * 2.0f));
+    boolean visualStale = lastVisualUpdateAt == 0 || now - lastVisualUpdateAt > staleTimeoutMs;
+    if (visualDriveMode == VisualDriveMode.STOP || visualStale) {
+      Control stopControl =
+          visualStale ? new Control(0.0f, 0.0f) : computeStraightStopHeadingHold(now);
+      applyHeadingControl(stopControl, now);
+      if (gyroTurnActive) {
+        finishGyroTurn(now, GyroTurnFinishReason.VISUAL_STOP);
+      }
+      if (now - lastTargetVisibleAt > TARGET_VISIBILITY_GRACE_MS) {
+        finalHeadingController.reset();
+        resetGyroTurnState();
+        resetStraightHeading();
+      }
+      return;
+    }
+
+    Control output = computeHeadingControl(now);
+    applyHeadingControl(output, now);
+  }
+
+  private Control computeHeadingControl(long now) {
+    Control baseControl = visualControl;
+    if (!gyroHeadingValid) {
+      return visualGoalReached ? new Control(0.0f, 0.0f) : baseControl;
+    }
+
+    if (visualGoalReached) {
+      if (gyroTurnActive) {
+        finishGyroTurn(now, GyroTurnFinishReason.MODE_CHANGED);
+      }
+      FinalHeadingController.Update finalUpdate =
+          finalHeadingController.update(
+              true, visualCenterError, currentYawDeg, now, lastVisualUpdateAt, mirrorControl);
+      if (finalUpdate.isStarted()) {
+        Timber.i(
+            "Final heading %s start: error=%.3f frozen=%.1f deg step=%.1f yaw=%.1f",
+            finalUpdate.isHoldCorrection() ? "hold correction" : "align",
+            finalUpdate.getCenterError(),
+            finalUpdate.getFrozenTargetDeltaDeg(),
+            finalUpdate.getTargetDeltaDeg(),
+            currentYawDeg);
+      }
+      if (finalUpdate.isFinished()) {
+        Timber.i(
+            "Final heading align finish: reason=%s turned=%.1f target=%.1f deg",
+            finalUpdate.getFinishReason(),
+            finalUpdate.getTurnedDeg(),
+            finalUpdate.getTargetDeltaDeg());
+      }
+      return finalUpdate.isHandled() ? finalUpdate.getControl() : new Control(0.0f, 0.0f);
+    }
+
+    finalHeadingController.reset();
+    if (visualDriveMode == VisualDriveMode.TURN) {
+      if (gyroTurnRestartBlocked) {
+        if (lastVisualUpdateAt <= gyroTurnCompletionVisionTimestamp) {
+          return new Control(0.0f, 0.0f);
+        }
+        float centerError = Math.abs(visualCenterError);
+        if (centerError <= GYRO_TURN_CENTER_SETTLED_ERROR) {
+          gyroTurnRestartBlocked = false;
+          return new Control(0.0f, 0.0f);
+        }
+        if (centerError < GYRO_TURN_RESTART_ERROR) {
+          return new Control(0.0f, 0.0f);
+        }
+        gyroTurnRestartBlocked = false;
+      }
+      if (now < gyroTurnCooldownUntil) {
+        return new Control(0.0f, 0.0f);
+      }
+      if (!gyroTurnActive) {
+        float centerError = visualCenterError;
+        float bearingDeg =
+            Math.max(
+                GYRO_TURN_MIN_BEARING_DEG,
+                Math.min(
+                    GYRO_TURN_MAX_BEARING_DEG, Math.abs(centerError) * GYRO_TURN_MAX_BEARING_DEG));
+        gyroTurnStartYawDeg = currentYawDeg;
+        gyroTurnTargetDeltaDeg = Math.copySign(bearingDeg, centerError) * GYRO_TURN_TARGET_YAW_SIGN;
+        smoothedGyroTurnControl = 0.0f;
+        lastGyroTurnYawDeg = currentYawDeg;
+        lastGyroTurnYawAt = now;
+        filteredGyroTurnYawRateDps = 0.0f;
+        gyroTurnStartedAt = now;
+        gyroTurnActive = true;
+        Timber.i(
+            "Gyro turn start: error=%.3f target=%.1f deg", centerError, gyroTurnTargetDeltaDeg);
+      }
+
+      float turnedDeg = shortestAngle(currentYawDeg - gyroTurnStartYawDeg);
+      float targetDeltaDeg = gyroTurnTargetDeltaDeg;
+      float turnDt = Math.max(0.02f, Math.min(0.5f, (now - lastGyroTurnYawAt) / 1000.0f));
+      float rawYawRate = shortestAngle(currentYawDeg - lastGyroTurnYawDeg) / turnDt;
+      filteredGyroTurnYawRateDps +=
+          (rawYawRate - filteredGyroTurnYawRateDps) * GYRO_TURN_YAW_RATE_FILTER;
+      lastGyroTurnYawDeg = currentYawDeg;
+      lastGyroTurnYawAt = now;
+      float predictedCoastDeg =
+          Math.min(
+              GYRO_TURN_MAX_BRAKE_LEAD_DEG,
+              Math.abs(filteredGyroTurnYawRateDps) * GYRO_TURN_BRAKE_LEAD_MS / 1000.0f);
+      boolean sameDirection = Math.signum(turnedDeg) == Math.signum(targetDeltaDeg);
+      float remainingTurnDeg = Math.max(0.0f, Math.abs(targetDeltaDeg) - Math.abs(turnedDeg));
+      boolean coastStop =
+          sameDirection
+              && remainingTurnDeg > GYRO_TURN_DEADBAND_DEG
+              && remainingTurnDeg <= GYRO_TURN_COAST_STOP_ZONE_DEG
+              && Math.abs(filteredGyroTurnYawRateDps) >= GYRO_TURN_COAST_STOP_MIN_RATE_DPS;
+      boolean targetReached =
+          sameDirection
+              && Math.abs(turnedDeg)
+                  >= Math.max(
+                      0.0f, Math.abs(targetDeltaDeg) - GYRO_TURN_DEADBAND_DEG - predictedCoastDeg);
+      boolean overshot =
+          sameDirection
+              && Math.abs(turnedDeg) > Math.abs(targetDeltaDeg) + GYRO_TURN_MAX_OVERSHOOT_DEG;
+      boolean wrongDirection =
+          !sameDirection
+              && Math.abs(turnedDeg)
+                  > Math.max(GYRO_TURN_WRONG_DIRECTION_MIN_DEG, Math.abs(targetDeltaDeg) * 0.25f)
+              && now - gyroTurnStartedAt >= GYRO_TURN_WRONG_DIRECTION_MIN_MS;
+      boolean timedOut = now - gyroTurnStartedAt >= GYRO_TURN_TIMEOUT_MS;
+      if (coastStop || targetReached || overshot || wrongDirection || timedOut) {
+        GyroTurnFinishReason reason =
+            coastStop
+                ? GyroTurnFinishReason.COAST_STOP
+                : (overshot
+                    ? GyroTurnFinishReason.OVERSHOOT
+                    : (targetReached
+                        ? GyroTurnFinishReason.TARGET_REACHED
+                        : (wrongDirection
+                            ? GyroTurnFinishReason.WRONG_DIRECTION
+                            : GyroTurnFinishReason.TIMEOUT)));
+        finishGyroTurn(now, reason);
+        return new Control(0.0f, 0.0f);
+      }
+      float requestedTurnControl = Math.max(baseControl.getLeft(), baseControl.getRight());
+      smoothedGyroTurnControl +=
+          (requestedTurnControl - smoothedGyroTurnControl) * GYRO_TURN_CONTROL_SMOOTHING;
+      return baseControl.getLeft() > 0.0f
+          ? new Control(smoothedGyroTurnControl, 0.0f)
+          : new Control(0.0f, smoothedGyroTurnControl);
+    }
+
+    if (gyroTurnActive) {
+      finishGyroTurn(now, GyroTurnFinishReason.MODE_CHANGED);
+    }
+    if (visualDriveMode == VisualDriveMode.STRAIGHT) {
+      straightStopDetectedAt = 0;
+      straightStopHoldStarted = false;
+      return applyHeadingHold(baseControl, now);
+    }
+    resetStraightHeading();
+    return baseControl;
+  }
+
+  private void applyHeadingControl(Control output, long now) {
+    boolean changed =
+        lastAppliedControl == null
+            || Math.abs(lastAppliedControl.getLeft() - output.getLeft()) > 0.005f
+            || Math.abs(lastAppliedControl.getRight() - output.getRight()) > 0.005f;
+    if (changed || now - lastControlSentAt >= 200) {
+      vehicle.setControl(output);
+      lastAppliedControl = output;
+      lastControlSentAt = now;
+    }
+    updateControlInfoThrottled(now);
+  }
+
+  private void updateControlInfoThrottled(long now) {
+    if (now - lastControlInfoUpdateAt >= CONTROL_INFO_UPDATE_INTERVAL_MS) {
+      lastControlInfoUpdateAt = now;
+      updateControlInfo();
+    }
+  }
+
+  private synchronized Control applyHeadingHold(Control control, long now) {
+    if (control.getLeft() <= 0.0f || control.getRight() <= 0.0f) {
+      if (straightHeadingActive
+          && now - lastStraightHeadingActiveAt <= STRAIGHT_HEADING_INTERRUPT_GRACE_MS) {
+        return control;
+      }
+      resetStraightHeading();
+      return control;
+    }
+    if (!straightHeadingActive) {
+      straightHeadingActive = true;
+      straightReferenceYawDeg = currentYawDeg;
+      straightHeadingIntegral = 0.0f;
+      lastStraightHeadingError = 0.0f;
+      filteredStraightHeadingErrorRate = 0.0f;
+      straightHeadingStartedAt = now;
+      lastStraightCorrectionAt = now;
+      lastStraightHeadingLogAt = now;
+      lastStraightHeadingActiveAt = now;
+      Timber.i("Straight heading baseline: yaw=%.1f deg", straightReferenceYawDeg);
+      return control;
+    }
+    lastStraightHeadingActiveAt = now;
+    float dt = Math.max(0.02f, Math.min(0.5f, (now - lastStraightCorrectionAt) / 1000.0f));
+    lastStraightCorrectionAt = now;
+    float headingError =
+        shortestAngle(currentYawDeg - straightReferenceYawDeg) * GYRO_STRAIGHT_YAW_SIGN;
+    if (Math.abs(headingError) < GYRO_HEADING_DEADBAND_DEG) {
+      straightHeadingIntegral *= 0.8f;
+      filteredStraightHeadingErrorRate *= 0.5f;
+      lastStraightHeadingError = headingError;
+      return control;
+    }
+    float rawErrorRate = (headingError - lastStraightHeadingError) / dt;
+    filteredStraightHeadingErrorRate +=
+        (rawErrorRate - filteredStraightHeadingErrorRate) * GYRO_HEADING_DERIVATIVE_FILTER;
+    lastStraightHeadingError = headingError;
+    straightHeadingIntegral =
+        Math.max(
+            -GYRO_HEADING_INTEGRAL_LIMIT,
+            Math.min(GYRO_HEADING_INTEGRAL_LIMIT, straightHeadingIntegral + headingError * dt));
+    float maxCorrection =
+        now - straightHeadingStartedAt < GYRO_HEADING_STARTUP_MS
+            ? GYRO_HEADING_STARTUP_MAX_DIFF
+            : GYRO_HEADING_MAX_DIFF;
+    float correction =
+        Math.max(
+            -maxCorrection,
+            Math.min(
+                maxCorrection,
+                GYRO_HEADING_KP * headingError
+                    + GYRO_HEADING_KD * filteredStraightHeadingErrorRate
+                    + GYRO_HEADING_KI * straightHeadingIntegral));
+    if (now - lastStraightHeadingLogAt >= 500) {
+      Timber.i(
+          "Straight heading: yaw=%.1f ref=%.1f error=%.1f dt=%.3f correction=%.3f",
+          currentYawDeg, straightReferenceYawDeg, headingError, dt, correction);
+      lastStraightHeadingLogAt = now;
+    }
+    float left = Math.max(0.0f, Math.min(1.0f, control.getLeft() - correction));
+    float right = Math.max(0.0f, Math.min(1.0f, control.getRight() + correction));
+    return new Control(left, right);
+  }
+
+  private synchronized Control computeStraightStopHeadingHold(long now) {
+    if (!straightHeadingActive) {
+      return new Control(0.0f, 0.0f);
+    }
+    if (straightStopDetectedAt == 0) {
+      straightStopDetectedAt = now;
+    }
+    if (now - straightStopDetectedAt < STRAIGHT_STOP_HOLD_SETTLE_MS) {
+      return new Control(0.0f, 0.0f);
+    }
+
+    float headingError = shortestAngle(currentYawDeg - straightReferenceYawDeg);
+    if (Math.abs(headingError) <= STRAIGHT_STOP_HOLD_DEADBAND_DEG
+        || now - straightStopDetectedAt >= STRAIGHT_STOP_HOLD_TIMEOUT_MS) {
+      return new Control(0.0f, 0.0f);
+    }
+    if (!straightStopHoldStarted) {
+      straightStopHoldStarted = true;
+      Timber.i(
+          "Straight stop hold start: yaw=%.1f ref=%.1f error=%.1f",
+          currentYawDeg, straightReferenceYawDeg, headingError);
+    }
+    return headingError > 0.0f
+        ? new Control(STRAIGHT_STOP_HOLD_CONTROL, 0.0f)
+        : new Control(0.0f, STRAIGHT_STOP_HOLD_CONTROL);
+  }
+
+  private synchronized void finishGyroTurn(long now, GyroTurnFinishReason reason) {
+    Timber.i(
+        "Gyro turn finish: reason=%s elapsed=%dms turned=%.1f deg target=%.1f deg",
+        reason,
+        now - gyroTurnStartedAt,
+        shortestAngle(currentYawDeg - gyroTurnStartYawDeg),
+        gyroTurnTargetDeltaDeg);
+    gyroTurnActive = false;
+    gyroTurnCooldownUntil = now + GYRO_TURN_COOLDOWN_MS;
+    gyroTurnRestartBlocked = true;
+    gyroTurnCompletionVisionTimestamp = lastVisualUpdateAt;
+    smoothedGyroTurnControl = 0.0f;
+    filteredGyroTurnYawRateDps = 0.0f;
+    resetStraightHeading();
+  }
+
+  private synchronized void resetStraightHeading() {
+    straightHeadingActive = false;
+    straightHeadingIntegral = 0.0f;
+    lastStraightHeadingError = 0.0f;
+    filteredStraightHeadingErrorRate = 0.0f;
+    straightHeadingStartedAt = 0;
+    straightStopDetectedAt = 0;
+    straightStopHoldStarted = false;
+    lastStraightCorrectionAt = 0;
+    lastStraightHeadingLogAt = 0;
+    lastStraightHeadingActiveAt = 0;
+  }
+
+  private synchronized void resetGyroTurnState() {
+    gyroTurnActive = false;
+    gyroTurnStartYawDeg = 0.0f;
+    gyroTurnTargetDeltaDeg = 0.0f;
+    smoothedGyroTurnControl = 0.0f;
+    lastGyroTurnYawDeg = 0.0f;
+    lastGyroTurnYawAt = 0;
+    filteredGyroTurnYawRateDps = 0.0f;
+    gyroTurnStartedAt = 0;
+    gyroTurnCooldownUntil = 0;
+    gyroTurnRestartBlocked = false;
+    gyroTurnCompletionVisionTimestamp = 0;
+  }
+
+  private static float shortestAngle(float angleDeg) {
+    float angle = angleDeg % 360.0f;
+    if (angle >= 180.0f) angle -= 360.0f;
+    if (angle < -180.0f) angle += 360.0f;
+    return angle;
+  }
+
+  private void updateControlInfo() {
     float left = vehicle.getLeftSpeed();
     float right = vehicle.getRightSpeed();
     requireActivity()

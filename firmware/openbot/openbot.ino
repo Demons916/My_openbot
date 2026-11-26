@@ -51,8 +51,8 @@
 #define NO_PHONE_MODE 0  // drive without a phone; needs a sonar, else it drives straight ahead!
 #define HAS_GAMEPAD 0    // Bluetooth gamepad in no phone mode (ESP32, esp32_bluepad32 board package)
 #define GAMEPAD_DRIVE_MODE GAMEPAD_GAME  // GAMEPAD_GAME, GAMEPAD_JOYSTICK, GAMEPAD_DUAL
-#define COAST_MODE 1     // with no control, the motors coast (1) or brake (0)
-#define DEBUG 0          // debug output on the Serial Monitor (1,0)
+#define COAST_MODE 0     // with no control, the motors coast (1) or brake (0)
+#define DEBUG 1          // debug output on the Serial Monitor (1,0)
 
 // 3. Parts: set 1 (on) or 0 (off) if your robot differs from the standard body.
 //    DEFAULT_... keeps the body's default; the table shows the defaults.
@@ -72,10 +72,10 @@
 //   HAS_OLED                    0       0        0          0        0      0      0
 //   HAS_BLUETOOTH             on for the ESP32 bodies (link to the phone)
 
-#define HAS_VOLTAGE_DIVIDER DEFAULT_HAS_VOLTAGE_DIVIDER
-#define HAS_INDICATORS DEFAULT_HAS_INDICATORS
+#define HAS_VOLTAGE_DIVIDER 0
+#define HAS_INDICATORS 0
 #define HAS_SONAR DEFAULT_HAS_SONAR
-#define SONAR_MEDIAN DEFAULT_SONAR_MEDIAN
+#define SONAR_MEDIAN 1
 #define HAS_BUMPER DEFAULT_HAS_BUMPER
 #define HAS_SPEED_SENSORS_FRONT DEFAULT_HAS_SPEED_SENSORS_FRONT
 #define HAS_SPEED_SENSORS_BACK DEFAULT_HAS_SPEED_SENSORS_BACK
@@ -777,7 +777,7 @@ bool gamepad_obstacle_stop = true;
 const float US_TO_CM = 0.01715;               //cm/uS -> (343 * 100 / 1000000) / 2;
 const unsigned int MAX_SONAR_DISTANCE = 300;  //cm
 const unsigned long MAX_SONAR_TIME = (long)MAX_SONAR_DISTANCE * 2 * 10 / 343 + 1;
-const unsigned int STOP_DISTANCE = 10;  //cm
+const unsigned int STOP_DISTANCE = 15;  //cm
 #if (NO_PHONE_MODE)
 const unsigned int TURN_DISTANCE = 50;
 unsigned long sonar_interval = 100;
@@ -820,6 +820,36 @@ const unsigned int SCREEN_HEIGHT = 32;  // OLED display height, in pixels
 int ctrl_left = 0;
 int ctrl_right = 0;
 bool gamepad_driving = false;
+int motor_left_output = 0;
+int motor_right_output = 0;
+
+// Straight-driving calibration at 128,128: about 417 RPM left and 363 RPM right.
+int left_motor_trim_num = 100;  // enabled by the Android app with "k87"
+const int LEFT_MOTOR_TRIM_DEN = 100;
+
+#if (HAS_SPEED_SENSORS_FRONT or HAS_SPEED_SENSORS_BACK or HAS_SPEED_SENSORS_MIDDLE)
+const unsigned long MOTOR_CONTROL_INTERVAL = 100;
+const float RPM_PER_PWM = 2.8f;
+const float MOTOR_KP = 1.2f;
+const float MOTOR_KI = 0.4f;
+const float MOTOR_INTEGRAL_LIMIT = 80.0f;
+const float MOTOR_OUTPUT_LIMIT = 140.0f;
+const float MOTOR_TARGET_RPM_LIMIT = 400.0f;
+const int MOTOR_OUTPUT_SLEW_PER_CYCLE = 30;
+unsigned long motor_control_time = 0;
+float filtered_rpm_left = 0;
+float filtered_rpm_right = 0;
+float motor_integral_left = 0;
+float motor_integral_right = 0;
+float motor_pid_left = 0;
+float motor_pid_right = 0;
+bool motor_control_initialized = false;
+bool motor_control_started = false;
+int motor_control_dir_left = 0;
+int motor_control_dir_right = 0;
+int motor_command_left = 0;
+int motor_command_right = 0;
+#endif
 
 #if (HAS_VOLTAGE_DIVIDER)
 // Voltage measurement
@@ -1338,6 +1368,167 @@ void update_explore() {
 }
 #endif
 
+float get_left_feedforward() {
+  return ctrl_left * left_motor_trim_num / (float)LEFT_MOTOR_TRIM_DEN;
+}
+
+float get_right_feedforward() {
+  return ctrl_right;
+}
+
+#if (HAS_SPEED_SENSORS_FRONT or HAS_SPEED_SENSORS_BACK or HAS_SPEED_SENSORS_MIDDLE)
+
+void reset_motor_pid() {
+  motor_integral_left = 0;
+  motor_integral_right = 0;
+  motor_pid_left = 0;
+  motor_pid_right = 0;
+  motor_control_initialized = false;
+  motor_control_started = false;
+}
+
+void sample_wheel_speed(unsigned long duration) {
+  float rpm_factor = 60000.0f / duration / TICKS_PER_REV;
+  float left_sum = counter_lf + counter_lb + counter_lm;
+  float right_sum = counter_rf + counter_rb + counter_rm;
+
+#if (HAS_SPEED_SENSORS_FRONT and HAS_SPEED_SENSORS_BACK and HAS_SPEED_SENSORS_MIDDLE)
+  float raw_rpm_left = left_sum * rpm_factor / 3.0f;
+  float raw_rpm_right = right_sum * rpm_factor / 3.0f;
+#elif ((HAS_SPEED_SENSORS_FRONT and HAS_SPEED_SENSORS_BACK) or (HAS_SPEED_SENSORS_FRONT and HAS_SPEED_SENSORS_MIDDLE) or (HAS_SPEED_SENSORS_MIDDLE and HAS_SPEED_SENSORS_BACK))
+  float raw_rpm_left = left_sum * rpm_factor / 2.0f;
+  float raw_rpm_right = right_sum * rpm_factor / 2.0f;
+#else
+  float raw_rpm_left = left_sum * rpm_factor;
+  float raw_rpm_right = right_sum * rpm_factor;
+#endif
+
+  if (!motor_control_initialized) {
+    filtered_rpm_left = raw_rpm_left;
+    filtered_rpm_right = raw_rpm_right;
+  } else {
+    filtered_rpm_left = filtered_rpm_left * 0.5f + raw_rpm_left * 0.5f;
+    filtered_rpm_right = filtered_rpm_right * 0.5f + raw_rpm_right * 0.5f;
+  }
+
+  rpm_left = filtered_rpm_left;
+  rpm_right = filtered_rpm_right;
+  counter_lf = 0;
+  counter_rf = 0;
+  counter_lb = 0;
+  counter_rb = 0;
+  counter_lm = 0;
+  counter_rm = 0;
+}
+
+#endif
+
+void update_motor_control() {
+  int left_dir = ctrl_left > 0 ? 1 : (ctrl_left < 0 ? -1 : 0);
+  int right_dir = ctrl_right > 0 ? 1 : (ctrl_right < 0 ? -1 : 0);
+  bool command_jump =
+    abs(ctrl_left - motor_command_left) >= 20 || abs(ctrl_right - motor_command_right) >= 20;
+  bool direction_changed =
+    left_dir != motor_control_dir_left || right_dir != motor_control_dir_right;
+
+  if (left_dir == 0 && right_dir == 0) {
+    reset_motor_pid();
+  } else if (direction_changed || command_jump) {
+    reset_motor_pid();
+  }
+  if (direction_changed) {
+    motor_left_output = 0;
+    motor_right_output = 0;
+  }
+  motor_control_dir_left = left_dir;
+  motor_control_dir_right = right_dir;
+  motor_command_left = ctrl_left;
+  motor_command_right = ctrl_right;
+
+  if (ctrl_left == 0) {
+    motor_left_output = 0;
+    filtered_rpm_left = 0;
+    rpm_left = 0;
+    counter_lf = 0;
+    counter_lb = 0;
+    counter_lm = 0;
+  }
+  if (ctrl_right == 0) {
+    motor_right_output = 0;
+    filtered_rpm_right = 0;
+    rpm_right = 0;
+    counter_rf = 0;
+    counter_rb = 0;
+    counter_rm = 0;
+  }
+
+#if (HAS_SPEED_SENSORS_FRONT or HAS_SPEED_SENSORS_BACK or HAS_SPEED_SENSORS_MIDDLE)
+  unsigned long now = millis();
+  // Pivot commands need encoder feedback too; only same-speed balancing is restricted below.
+  if (left_dir != 0 || right_dir != 0) {
+    if (!motor_control_started) {
+      motor_control_time = now;
+      motor_control_started = true;
+    } else if ((unsigned long)(now - motor_control_time) >= MOTOR_CONTROL_INTERVAL) {
+      unsigned long duration = now - motor_control_time;
+      if (duration > 0) {
+        sample_wheel_speed(duration);
+        float dt = duration / 1000.0f;
+        float target_left =
+          constrain(ctrl_left * RPM_PER_PWM, -MOTOR_TARGET_RPM_LIMIT, MOTOR_TARGET_RPM_LIMIT);
+        float target_right =
+          constrain(ctrl_right * RPM_PER_PWM, -MOTOR_TARGET_RPM_LIMIT, MOTOR_TARGET_RPM_LIMIT);
+        // Each wheel follows its commanded target. Equal commands naturally share one target,
+        // while unequal commands preserve the intentional heading differential.
+        float error_left = target_left - filtered_rpm_left;
+        float error_right = target_right - filtered_rpm_right;
+
+        if (fabs(error_left) < 5.0f) error_left = 0;
+        if (fabs(error_right) < 5.0f) error_right = 0;
+
+        motor_integral_left =
+          constrain(motor_integral_left + error_left * dt, -MOTOR_INTEGRAL_LIMIT, MOTOR_INTEGRAL_LIMIT);
+        motor_integral_right =
+          constrain(motor_integral_right + error_right * dt, -MOTOR_INTEGRAL_LIMIT, MOTOR_INTEGRAL_LIMIT);
+        motor_pid_left =
+          constrain(MOTOR_KP * error_left + MOTOR_KI * motor_integral_left, -MOTOR_OUTPUT_LIMIT, MOTOR_OUTPUT_LIMIT);
+        motor_pid_right =
+          constrain(MOTOR_KP * error_right + MOTOR_KI * motor_integral_right, -MOTOR_OUTPUT_LIMIT, MOTOR_OUTPUT_LIMIT);
+        motor_control_initialized = true;
+        motor_control_time = now;
+#if DEBUG
+        Serial.print("Motor PID: tL=");
+        Serial.print(target_left);
+        Serial.print(" tR=");
+        Serial.print(target_right);
+        Serial.print(" rL=");
+        Serial.print(filtered_rpm_left);
+        Serial.print(" rR=");
+        Serial.print(filtered_rpm_right);
+        Serial.print(" oL=");
+        Serial.print(motor_left_output);
+        Serial.print(" oR=");
+        Serial.println(motor_right_output);
+#endif
+      }
+    }
+  }
+#endif
+
+  if (ctrl_left != 0) {
+    int desired_left = constrain((int)(get_left_feedforward() + motor_pid_left), -255, 255);
+    desired_left = left_dir > 0 ? constrain(desired_left, 0, 255) : constrain(desired_left, -255, 0);
+    motor_left_output +=
+      constrain(desired_left - motor_left_output, -MOTOR_OUTPUT_SLEW_PER_CYCLE, MOTOR_OUTPUT_SLEW_PER_CYCLE);
+  }
+  if (ctrl_right != 0) {
+    int desired_right = constrain((int)(get_right_feedforward() + motor_pid_right), -255, 255);
+    desired_right = right_dir > 0 ? constrain(desired_right, 0, 255) : constrain(desired_right, -255, 0);
+    motor_right_output +=
+      constrain(desired_right - motor_right_output, -MOTOR_OUTPUT_SLEW_PER_CYCLE, MOTOR_OUTPUT_SLEW_PER_CYCLE);
+  }
+}
+
 void update_vehicle() {
 #if (OPENBOT == RC_CAR)
   update_throttle();
@@ -1346,6 +1537,7 @@ void update_vehicle() {
   update_left_motors_mtv();
   update_right_motors_mtv();
 #else
+  update_motor_control();
   update_left_motors();
   update_right_motors();
 #endif
@@ -1426,12 +1618,13 @@ void coast_right_motors_mtv() {
 #else
 
 void update_left_motors() {
-  if (ctrl_left < 0) {
-    analogWrite(PIN_PWM_L1, -ctrl_left);
+  int left_output = motor_left_output;
+  if (left_output < 0) {
+    analogWrite(PIN_PWM_L1, -left_output);
     analogWrite(PIN_PWM_L2, 0);
-  } else if (ctrl_left > 0) {
+  } else if (left_output > 0) {
     analogWrite(PIN_PWM_L1, 0);
-    analogWrite(PIN_PWM_L2, ctrl_left);
+    analogWrite(PIN_PWM_L2, left_output);
   } else {
     if (coast_mode) {
       coast_left_motors();
@@ -1452,12 +1645,12 @@ void coast_left_motors() {
 }
 
 void update_right_motors() {
-  if (ctrl_right < 0) {
-    analogWrite(PIN_PWM_R1, -ctrl_right);
+  if (motor_right_output < 0) {
+    analogWrite(PIN_PWM_R1, -motor_right_output);
     analogWrite(PIN_PWM_R2, 0);
-  } else if (ctrl_right > 0) {
+  } else if (motor_right_output > 0) {
     analogWrite(PIN_PWM_R1, 0);
-    analogWrite(PIN_PWM_R2, ctrl_right);
+    analogWrite(PIN_PWM_R2, motor_right_output);
   } else {
     if (coast_mode) {
       coast_right_motors();
@@ -1491,7 +1684,7 @@ boolean almost_equal(int a, int b, int eps) {
   return abs(a - b) <= eps;
 }
 
-// Stop if the robot drives forward and an obstacle is closer than STOP_DISTANCE
+// Stop forward translation near an obstacle, but allow single-wheel pivot alignment.
 void stop_at_obstacle() {
   if (distance_estimate <= STOP_DISTANCE && ctrl_left > 0 && ctrl_right > 0) {
     ctrl_left = 0;
@@ -1785,6 +1978,14 @@ void process_ctrl_msg() {
 #endif
 }
 
+void process_motor_trim_msg() {
+  left_motor_trim_num = constrain(atoi(msg_buf), 50, 150);
+#if DEBUG
+  Serial.print("Left motor trim: ");
+  Serial.println(left_motor_trim_num);
+#endif
+}
+
 #if (HAS_LEDS_FRONT || HAS_LEDS_BACK)
 void process_light_msg() {
   char *tmp;                    // this is used by strtok() as an index
@@ -1964,6 +2165,9 @@ void parse_msg() {
     case 'h':
       process_heartbeat_msg();
       break;
+    case 'k':
+      process_motor_trim_msg();
+      break;
 #if HAS_INDICATORS
     case 'i':
       process_indicator_msg();
@@ -2077,19 +2281,11 @@ void send_voltage_reading() {
 #if (HAS_SPEED_SENSORS_FRONT or HAS_SPEED_SENSORS_BACK or HAS_SPEED_SENSORS_MIDDLE)
 
 void send_wheel_reading(long duration) {
-  float rpm_factor = 60.0 * 1000.0 / duration / TICKS_PER_REV;
-  rpm_left = (counter_lf + counter_lb + counter_lm) * rpm_factor;
-  rpm_right = (counter_rf + counter_rb + counter_rm) * rpm_factor;
-  counter_lf = 0;
-  counter_rf = 0;
-  counter_lb = 0;
-  counter_rb = 0;
-  counter_lm = 0;
-  counter_rm = 0;
+  (void)duration;
 #if (HAS_SPEED_SENSORS_FRONT and HAS_SPEED_SENSORS_BACK and HAS_SPEED_SENSORS_MIDDLE)
-  sendData("w" + String(rpm_left / 3) + "," + String(rpm_right / 3));
+  sendData("w" + String(rpm_left) + "," + String(rpm_right));
 #elif ((HAS_SPEED_SENSORS_FRONT and HAS_SPEED_SENSORS_BACK) or (HAS_SPEED_SENSORS_FRONT and HAS_SPEED_SENSORS_MIDDLE) or (HAS_SPEED_SENSORS_MIDDLE and HAS_SPEED_SENSORS_BACK))
-  sendData("w" + String(rpm_left / 2) + "," + String(rpm_right / 2));
+  sendData("w" + String(rpm_left) + "," + String(rpm_right));
 #elif (HAS_SPEED_SENSORS_FRONT or HAS_SPEED_SENSORS_BACK or HAS_SPEED_SENSORS_MIDDLE)
   sendData("w" + String(rpm_left) + "," + String(rpm_right));
 #endif

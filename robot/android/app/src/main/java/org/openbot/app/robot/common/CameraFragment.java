@@ -6,8 +6,10 @@ import android.graphics.Bitmap;
 import android.os.Bundle;
 import android.util.Size;
 import android.view.LayoutInflater;
+import android.view.Surface;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.Toast;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
@@ -147,8 +149,15 @@ public abstract class CameraFragment extends ControlsFragment {
   private void bindCameraUseCases() {
     converter = new YuvToRgbConverter(requireContext());
     bitmapBuffer = null;
-    preview = new Preview.Builder().setTargetAspectRatio(AspectRatio.RATIO_16_9).build();
-    final boolean rotated = ImageUtils.getScreenOrientation(requireActivity()) % 180 == 90;
+    previewView.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
+    final int targetRotation = ImageUtils.getDisplayRotation(requireActivity());
+    preview =
+        new Preview.Builder()
+            .setTargetAspectRatio(AspectRatio.RATIO_16_9)
+            .setTargetRotation(targetRotation)
+            .build();
+    final boolean rotated =
+        targetRotation == Surface.ROTATION_90 || targetRotation == Surface.ROTATION_270;
     final PreviewView.ScaleType scaleType =
         rotated ? PreviewView.ScaleType.FIT_CENTER : PreviewView.ScaleType.FIT_START;
     previewView.setScaleType(scaleType);
@@ -159,9 +168,16 @@ public abstract class CameraFragment extends ControlsFragment {
 
     if (analyserResolution == null)
       imageAnalysis =
-          new ImageAnalysis.Builder().setTargetAspectRatio(AspectRatio.RATIO_16_9).build();
+          new ImageAnalysis.Builder()
+              .setTargetAspectRatio(AspectRatio.RATIO_16_9)
+              .setTargetRotation(targetRotation)
+              .build();
     else
-      imageAnalysis = new ImageAnalysis.Builder().setTargetResolution(analyserResolution).build();
+      imageAnalysis =
+          new ImageAnalysis.Builder()
+              .setTargetResolution(analyserResolution)
+              .setTargetRotation(targetRotation)
+              .build();
     imageAnalysis.setAnalyzer(cameraExecutor, this::analyzeFrame);
     try {
       if (cameraProvider != null) {
@@ -171,6 +187,16 @@ public abstract class CameraFragment extends ControlsFragment {
       }
     } catch (Exception e) {
       Timber.e("Use case binding failed: %s", e.toString());
+      if (analyserResolution != null) {
+        analyserResolution = null;
+        bindCameraUseCases();
+        return;
+      }
+      Toast.makeText(
+              requireContext(),
+              "Camera preview failed: " + e.getMessage(),
+              Toast.LENGTH_LONG)
+          .show();
       // No preview frames will arrive, so let WebRTC use its own camera capturer again.
       WebRtcServer.setLocalPreviewActive(this, false, null);
     }
